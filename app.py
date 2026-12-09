@@ -1,5 +1,3 @@
-"""Streamlit interface for the GlassBox LLM experience."""
-
 from __future__ import annotations
 
 from html import escape
