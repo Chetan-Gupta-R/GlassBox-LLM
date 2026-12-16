@@ -577,6 +577,10 @@ def _render_export(
 st.title("GlassBox LLM")
 st.caption(f"Local inference trace · {MODEL_ID}")
 
+with st.spinner("Loading the local model into memory..."):
+    model, tokenizer, device = get_model_resources()
+st.caption(f"Model ready on {device}.")
+
 with st.sidebar:
     st.header("Generation controls")
     temperature = st.slider(
@@ -585,8 +589,9 @@ with st.sidebar:
     top_k = st.slider("Top-K (0 disables)", min_value=0, max_value=100, value=40)
     top_p = st.slider("Top-P", min_value=0.05, max_value=1.0, value=0.9, step=0.05)
     max_new_tokens = st.slider(
-        "Maximum new tokens", min_value=1, max_value=256, value=96, step=1
+        "Maximum new tokens", min_value=1, max_value=256, value=48, step=1
     )
+    st.caption("Default is 48 tokens for quicker replies; raise it for longer answers.")
     st.divider()
     attention_layer = st.selectbox(
         "Attention layer",
@@ -615,10 +620,7 @@ if generate:
     if not prompt.strip():
         st.error("Enter a non-empty prompt before generating a response.")
     else:
-        with st.spinner(
-            "Loading the local model if needed, then tracing the prompt and response..."
-        ):
-            model, tokenizer, device = get_model_resources()
+        with st.spinner("Tracing the prompt and generating the response..."):
             raw_token_ids, raw_tokens = tokenize_prompt(tokenizer, prompt)
             chat_input_ids, chat_template_text = format_chat_prompt_details(
                 tokenizer, prompt
@@ -675,6 +677,11 @@ tabs = st.tabs(["Chat", "Tokens", "Embeddings", "Attention", "Layers", "Logits",
 with tabs[0]:
     _render_branch_controls(result)
     branch_result = st.session_state.get("branch_result")
+    if len(result["steps"]) >= result["settings"]["max_new_tokens"]:
+        st.info(
+            "The response reached its token limit. Increase Maximum new tokens "
+            "in the sidebar if you want a longer answer."
+        )
     if branch_result is None:
         st.subheader("Response")
         st.caption(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,9 @@ MAX_CONTEXT_TOKENS = 256
 MAX_ATTENTION_TOKENS = 256
 PREDICTION_COUNT = 20
 STORED_CANDIDATE_COUNT = 200
+_USE_SDPA_DECODE_ATTENTION: ContextVar[bool] = ContextVar(
+    "use_sdpa_decode_attention", default=False
+)
 
 
 def _stable_eager_attention_forward(
@@ -29,9 +33,22 @@ def _stable_eager_attention_forward(
     scaling: float,
     dropout: float = 0.0,
     **kwargs: Any,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     key_states = modeling_qwen2.repeat_kv(key, module.num_key_value_groups)
     value_states = modeling_qwen2.repeat_kv(value, module.num_key_value_groups)
+    if _USE_SDPA_DECODE_ATTENTION.get():
+        # Decode does not request attention maps, so use the fused kernel there.
+        output = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key_states,
+            value_states,
+            attn_mask=attention_mask,
+            dropout_p=dropout if module.training else 0.0,
+            is_causal=False,
+            scale=scaling,
+        )
+        return output.transpose(1, 2).contiguous(), None
+
     scores = torch.matmul(
         query.float(), key_states.float().transpose(2, 3)
     ) * scaling
@@ -97,10 +114,30 @@ def _filtered_distribution(
     vocabulary_size = scores.numel()
 
     if 0 < top_k < vocabulary_size:
-        kept_indices = torch.topk(scores, top_k).indices
-        keep_mask = torch.zeros_like(scores, dtype=torch.bool)
-        keep_mask[kept_indices] = True
-        scores.masked_fill_(~keep_mask, float("-inf"))
+        kept_scores, kept_indices = torch.topk(scores, top_k)
+        if top_p <= 0:
+            kept_probabilities = torch.zeros_like(kept_scores)
+            kept_probabilities[0] = 1.0
+        elif top_p < 1:
+            sorted_scores, sorted_positions = torch.sort(
+                kept_scores, descending=True
+            )
+            sorted_probabilities = torch.softmax(sorted_scores, dim=-1)
+            cumulative_probabilities = torch.cumsum(
+                sorted_probabilities, dim=-1
+            )
+            remove_mask = (
+                cumulative_probabilities - sorted_probabilities >= top_p
+            )
+            remove_mask[0] = False
+            kept_scores[sorted_positions[remove_mask]] = float("-inf")
+            kept_probabilities = torch.softmax(kept_scores, dim=-1)
+        else:
+            kept_probabilities = torch.softmax(kept_scores, dim=-1)
+
+        probabilities = torch.zeros_like(scores)
+        probabilities.scatter_(0, kept_indices, kept_probabilities)
+        return probabilities
 
     if top_p <= 0:
         best_index = torch.argmax(scores)
@@ -141,50 +178,109 @@ def adjust_stored_candidates(
 def _top_predictions(logits: torch.Tensor, tokenizer: Any) -> list[dict[str, Any]]:
     count = min(PREDICTION_COUNT, logits.numel())
     values, token_ids = torch.topk(logits.float(), count)
+    token_id_list = token_ids.tolist()
     probabilities = torch.softmax(logits.float(), dim=-1)[token_ids]
+    tokens = tokenizer.convert_ids_to_tokens(token_id_list)
     return [
         {
-            "token_id": int(token_id),
-            "token": visible_token(tokenizer.convert_ids_to_tokens(int(token_id))),
+            "token_id": token_id,
+            "token": visible_token(token),
             "logit": float(value),
             "probability": float(probability),
         }
-        for value, token_id, probability in zip(
-            values.tolist(), token_ids.tolist(), probabilities.tolist()
+        for value, token_id, token, probability in zip(
+            values.tolist(), token_id_list, tokens, probabilities.tolist()
         )
     ]
 
 
 def _top_candidates(
-    logits: torch.Tensor,
-    raw_probabilities: torch.Tensor,
-    sampling_probabilities: torch.Tensor,
+    token_ids: list[int],
+    values: list[float],
+    raw_probabilities: list[float],
+    sampling_probabilities: list[float],
     tokenizer: Any,
 ) -> list[dict[str, Any]]:
-    count = min(STORED_CANDIDATE_COUNT, logits.numel())
-    values, token_ids = torch.topk(logits.float(), count)
-    token_id_list = token_ids.tolist()
-    raw_probabilities = raw_probabilities[token_ids].tolist()
-    sampling_probabilities = sampling_probabilities[token_ids].tolist()
+    tokens = tokenizer.convert_ids_to_tokens(token_ids)
     return [
         {
             "rank": rank,
-            "token_id": int(token_id),
-            "token": visible_token(tokenizer.convert_ids_to_tokens(int(token_id))),
+            "token_id": token_id,
+            "token": visible_token(token),
             "logit": float(value),
             "probability": float(raw_probability),
             "sampling_probability": float(sampling_probability),
         }
-        for rank, (value, token_id, raw_probability, sampling_probability) in enumerate(
-            zip(
-                values.tolist(),
-                token_id_list,
-                raw_probabilities,
-                sampling_probabilities,
-            ),
+        for rank, (
+            value,
+            token_id,
+            token,
+            raw_probability,
+            sampling_probability,
+        ) in enumerate(
+            zip(values, token_ids, tokens, raw_probabilities, sampling_probabilities),
             start=1,
         )
     ]
+
+
+def _sample_from_logits(
+    logits: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    candidate_logits: torch.Tensor,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample from logits while avoiding a full-vocabulary distribution for Top-K."""
+    candidate_count = candidate_ids.numel()
+    candidate_probabilities = torch.zeros(
+        candidate_count, dtype=torch.float32, device=logits.device
+    )
+
+    if temperature <= 0:
+        candidate_probabilities[0] = 1.0
+        return candidate_ids[0], candidate_probabilities, candidate_probabilities[0]
+
+    vocabulary_size = logits.numel()
+    if 0 < top_k <= candidate_count and top_k < vocabulary_size:
+        filtered_logits = candidate_logits[:top_k].float() / temperature
+        if top_p <= 0:
+            kept_probabilities = torch.zeros_like(filtered_logits)
+            kept_probabilities[0] = 1.0
+        else:
+            if top_p < 1:
+                sorted_probabilities = torch.softmax(filtered_logits, dim=-1)
+                cumulative_probabilities = torch.cumsum(
+                    sorted_probabilities, dim=-1
+                )
+                remove_mask = (
+                    cumulative_probabilities - sorted_probabilities >= top_p
+                )
+                remove_mask[0] = False
+                filtered_logits = filtered_logits.masked_fill(
+                    remove_mask, float("-inf")
+                )
+            kept_probabilities = torch.softmax(filtered_logits, dim=-1)
+
+        candidate_probabilities[:top_k] = kept_probabilities
+        selected_position = torch.multinomial(
+            kept_probabilities, num_samples=1
+        ).squeeze(0)
+        next_token = candidate_ids[selected_position]
+        return (
+            next_token,
+            candidate_probabilities,
+            kept_probabilities[selected_position],
+        )
+
+    probabilities = _filtered_distribution(logits, temperature, top_k, top_p)
+    next_token = torch.multinomial(probabilities, num_samples=1).squeeze(0)
+    return (
+        next_token,
+        probabilities[candidate_ids],
+        probabilities[next_token],
+    )
 
 
 def _eos_token_ids(model: Any, tokenizer: Any) -> set[int]:
@@ -200,7 +296,7 @@ def _eos_token_ids(model: Any, tokenizer: Any) -> set[int]:
     }
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _generate_from_cache(
     model: Any,
     tokenizer: Any,
@@ -222,20 +318,65 @@ def _generate_from_cache(
 
     for offset in range(max_new_tokens):
         raw_probabilities = torch.softmax(logits.float(), dim=-1)
-        sampling_probabilities = _filtered_distribution(
-            logits, temperature, top_k, top_p
+        candidate_logits, candidate_ids = torch.topk(
+            logits.float(), min(STORED_CANDIDATE_COUNT, logits.numel())
         )
-        if temperature <= 0:
-            next_token = torch.argmax(sampling_probabilities)
-        else:
-            next_token = torch.multinomial(
-                sampling_probabilities, num_samples=1
-            ).squeeze(0)
-
-        token_id = int(next_token.item())
+        next_token, candidate_sampling_probabilities, selected_sampling_probability = (
+            _sample_from_logits(
+                logits,
+                candidate_ids,
+                candidate_logits,
+                temperature,
+                top_k,
+                top_p,
+            )
+        )
+        token_logit = logits[next_token].float()
+        entropy = -torch.sum(
+            raw_probabilities
+            * torch.log(raw_probabilities.clamp_min(1e-12))
+        )
+        step_details = torch.stack(
+            [
+                next_token.float(),
+                raw_probabilities[next_token],
+                selected_sampling_probability,
+                torch.count_nonzero(logits.float() > token_logit).float() + 1,
+                entropy,
+            ]
+        )
+        packed_details = torch.cat(
+            [
+                step_details,
+                candidate_ids.float(),
+                candidate_logits.float(),
+                raw_probabilities[candidate_ids],
+                candidate_sampling_probabilities,
+            ]
+        ).cpu().tolist()
+        token_id = int(packed_details[0])
         generated_ids.append(token_id)
         decoded_prefix_ids.append(token_id)
-        token_logit = logits[token_id].float()
+        candidate_count = candidate_ids.numel()
+        candidate_start = len(step_details)
+        candidate_ids_cpu = [
+            int(value)
+            for value in packed_details[
+                candidate_start : candidate_start + candidate_count
+            ]
+        ]
+        candidate_start += candidate_count
+        candidate_logits_cpu = packed_details[
+            candidate_start : candidate_start + candidate_count
+        ]
+        candidate_start += candidate_count
+        candidate_raw_probabilities = packed_details[
+            candidate_start : candidate_start + candidate_count
+        ]
+        candidate_start += candidate_count
+        candidate_sampling_cpu = packed_details[
+            candidate_start : candidate_start + candidate_count
+        ]
         token_text = tokenizer.decode(
             [token_id],
             skip_special_tokens=True,
@@ -247,19 +388,15 @@ def _generate_from_cache(
                 "token_id": token_id,
                 "token": visible_token(tokenizer.convert_ids_to_tokens(token_id)),
                 "text": token_text,
-                "probability": float(raw_probabilities[token_id]),
-                "rank": int(torch.count_nonzero(logits.float() > token_logit).item()) + 1,
-                "entropy": float(
-                    -torch.sum(
-                        raw_probabilities
-                        * torch.log(raw_probabilities.clamp_min(1e-12))
-                    ).item()
-                ),
-                "sampling_probability": float(sampling_probabilities[token_id]),
+                "probability": float(packed_details[1]),
+                "rank": int(packed_details[3]),
+                "entropy": float(packed_details[4]),
+                "sampling_probability": float(packed_details[2]),
                 "candidates": _top_candidates(
-                    logits,
-                    raw_probabilities,
-                    sampling_probabilities,
+                    candidate_ids_cpu,
+                    candidate_logits_cpu,
+                    candidate_raw_probabilities,
+                    candidate_sampling_cpu,
                     tokenizer,
                 ),
                 "prefix": tokenizer.decode(
@@ -280,13 +417,17 @@ def _generate_from_cache(
             ],
             dim=1,
         )
-        output = model(
-            input_ids=next_token.reshape(1, 1),
-            attention_mask=attention_mask,
-            past_key_values=past_key_values,
-            use_cache=True,
-            return_dict=True,
-        )
+        attention_context = _USE_SDPA_DECODE_ATTENTION.set(True)
+        try:
+            output = model(
+                input_ids=next_token.reshape(1, 1),
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                use_cache=True,
+                return_dict=True,
+            )
+        finally:
+            _USE_SDPA_DECODE_ATTENTION.reset(attention_context)
         logits = output.logits[0, -1, :].float()
         past_key_values = output.past_key_values
 
@@ -305,7 +446,7 @@ def _capture_full_attention(
         return {}, [], 0
 
     input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
-    with torch.no_grad():
+    with torch.inference_mode():
         output = model.model(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
@@ -353,7 +494,7 @@ def run_inference(
     input_ids = torch.tensor([context_ids], dtype=torch.long, device=device)
     attention_mask = torch.ones_like(input_ids)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         prefill = model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -405,7 +546,7 @@ def run_inference(
         clean_up_tokenization_spaces=False,
     )
     logit_lens: dict[int, list[dict[str, Any]]] = {}
-    with torch.no_grad():
+    with torch.inference_mode():
         layer_vectors = torch.stack(
             [hidden_state[0, -1] for hidden_state in prefill.hidden_states[1:]]
         )
@@ -484,7 +625,10 @@ def run_branch_inference(
     model_input_ids = original_result["model_input_ids"] + branch_prefix_ids
     input_ids = torch.tensor([model_input_ids], dtype=torch.long, device=device)
     attention_mask = torch.ones_like(input_ids)
-    with torch.no_grad():
+    remaining_tokens = max(
+        0, original_result["settings"]["max_new_tokens"] - step_number
+    )
+    with torch.inference_mode():
         prefill = model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -518,9 +662,6 @@ def run_branch_inference(
         *original_result["steps"][: step_number - 1],
         selected_step,
     ]
-    remaining_tokens = max(
-        0, original_result["settings"]["max_new_tokens"] - step_number
-    )
     continuation_ids: list[int] = []
     continuation_steps: list[dict[str, Any]] = []
     if (

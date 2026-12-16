@@ -15,21 +15,27 @@ streamlit run app.py
 ```
 
 The requirements install the CUDA 12.8 PyTorch build for NVIDIA systems. The
-first generation downloads the model and tokenizer into `model_cache/` in this
-project folder. Expect approximately 3 GB of model download. No external LLM
-API is used. On Apple Silicon or CPU-only systems, replace the PyTorch
+app loads the model and tokenizer at startup, before a prompt can be submitted.
+On the first start, it downloads them into `model_cache/` in this project
+folder; expect approximately 3 GB of model download. No external LLM API is
+used. On Apple Silicon or CPU-only systems, replace the PyTorch
 requirement with the platform-appropriate build from the official PyTorch
 installer; the app will select MPS or CPU when CUDA is unavailable.
 The model uses half precision on accelerators, with attention calculations
 accumulated in float32 for numerical stability.
+Incremental decoding uses PyTorch's fused scaled-dot-product attention where
+attention maps are not needed; eager attention remains enabled for the views
+that display attention weights.
 
 ## Usage
 
 Enter a prompt, adjust temperature, Top-K, Top-P, and maximum new tokens in the
-sidebar, then select **Generate**. Inference is performed once per generation
-click; the resulting trace is kept in Streamlit session state while you change
-tabs or visualization controls. The app applies Qwen's chat template for model
-input, while the Tokens and Embeddings tabs inspect the raw prompt.
+sidebar, then select **Generate**. The default response limit is 48 tokens to
+reduce wait time; the slider still allows up to 256. Inference is performed
+once per generation click; the resulting trace is kept in Streamlit session
+state while you change tabs or visualization controls. The app applies Qwen's
+chat template for model input, while the Tokens and Embeddings tabs inspect the
+raw prompt.
 
 ## Tabs
 
@@ -56,6 +62,10 @@ each step; adjusted probabilities are renormalized over those candidates and
 do not include lower-ranked vocabulary entries. Changing tabs or preview
 controls does not rerun inference. Explicitly creating a what-if branch runs a
 new continuation from the selected point.
+
+When Top-K is enabled, nucleus sampling only sorts those Top-K scores, which is
+equivalent to sorting the full vocabulary after Top-K masking and avoids
+unnecessary sorting work.
 
 Full-sequence attention is computed for prompt plus generated response. To
 bound memory and chart size, the displayed full-sequence matrix is limited to
