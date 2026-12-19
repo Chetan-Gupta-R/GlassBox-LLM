@@ -3,6 +3,20 @@ model_cache/
 __pycache__/
 *.py[cod]
 
+# LocalGPT runtime data
+data/documents/
+data/conversations/
+data/rag/
+data/*.sqlite3
+data/*.db
+*.faiss
+
+# Generated and downloaded artifacts
+*.log
+*.tmp
+downloads/
+uploads/
+
 # Local environments and secrets
 .env
 .env.*

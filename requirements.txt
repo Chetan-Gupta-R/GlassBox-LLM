@@ -5,3 +5,8 @@ streamlit
 plotly
 scikit-learn
 numpy
+pandas
+faiss-cpu
+sentence-transformers
+pypdf
+python-docx
