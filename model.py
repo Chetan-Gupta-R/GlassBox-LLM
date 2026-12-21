@@ -788,3 +788,93 @@ def nearest_vocabulary_tokens(
         }
         for neighbor_id, score in zip(id_values, score_values)
     ]
+
+
+def stream_messages(
+    model: Any,
+    tokenizer: Any,
+    messages: list[dict[str, str]],
+    device: torch.device,
+    temperature: float = 0.7,
+    top_k: int = 50,
+    top_p: float = 0.9,
+    max_new_tokens: int = 512,
+):
+    """Yield decoded tokens and compact top candidates while manually decoding."""
+    from tokenizer import format_messages_prompt_details
+
+    input_ids, rendered = format_messages_prompt_details(tokenizer, messages)
+    context_ids = input_ids[-MAX_CONTEXT_TOKENS:]
+    ids = torch.tensor([context_ids], dtype=torch.long, device=device)
+    attention_mask = torch.ones_like(ids)
+    eos_ids = _eos_token_ids(model, tokenizer)
+
+    with torch.inference_mode():
+        output = model(
+            input_ids=ids,
+            attention_mask=attention_mask,
+            use_cache=True,
+            output_attentions=False,
+            output_hidden_states=False,
+            return_dict=True,
+        )
+        logits = output.logits[0, -1, :].float()
+        past_key_values = output.past_key_values
+        generated_ids: list[int] = []
+        steps: list[dict[str, Any]] = []
+        for offset in range(max_new_tokens):
+            raw = torch.softmax(logits, dim=-1)
+            candidate_logits, candidate_ids = torch.topk(
+                logits, min(STORED_CANDIDATE_COUNT, logits.numel())
+            )
+            next_token, sampling_probs, sampling_prob = _sample_from_logits(
+                logits, candidate_ids, candidate_logits, temperature, top_k, top_p
+            )
+            token_id = int(next_token.item())
+            generated_ids.append(token_id)
+            text = tokenizer.decode(
+                [token_id], skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+            entropy = -torch.sum(raw * torch.log(raw.clamp_min(1e-12))).item()
+            candidates = _top_candidates(
+                [int(value) for value in candidate_ids.cpu().tolist()],
+                candidate_logits.cpu().tolist(),
+                raw[candidate_ids].cpu().tolist(),
+                sampling_probs.cpu().tolist(),
+                tokenizer,
+            )
+            step = {
+                "step": offset + 1,
+                "token_id": token_id,
+                "text": text,
+                "token": visible_token(tokenizer.convert_ids_to_tokens(token_id)),
+                "probability": float(raw[token_id].item()),
+                "sampling_probability": float(sampling_prob.item()),
+                "rank": int(torch.count_nonzero(logits > logits[token_id]).item()) + 1,
+                "entropy": float(entropy),
+                "candidates": candidates[:50],
+            }
+            steps.append(step)
+            yield {"type": "step", "step": step, "text": text,
+                   "rendered_prompt": rendered, "model_input_ids": context_ids}
+            if token_id in eos_ids or offset + 1 >= max_new_tokens:
+                break
+            attention_mask = torch.cat(
+                [attention_mask, torch.ones((1, 1), dtype=torch.long, device=device)], dim=1
+            )
+            decode_context = _USE_SDPA_DECODE_ATTENTION.set(True)
+            try:
+                output = model(
+                    input_ids=next_token.reshape(1, 1),
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    return_dict=True,
+                )
+            finally:
+                _USE_SDPA_DECODE_ATTENTION.reset(decode_context)
+            logits = output.logits[0, -1, :].float()
+            past_key_values = output.past_key_values
+        yield {"type": "done", "generated_ids": generated_ids, "steps": steps,
+               "rendered_prompt": rendered, "model_input_ids": context_ids}

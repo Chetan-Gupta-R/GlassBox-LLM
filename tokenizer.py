@@ -56,6 +56,29 @@ def format_chat_prompt_details(
     return [int(token_id) for token_id in formatted], rendered
 
 
+def format_messages_prompt_details(
+    tokenizer: Any, messages: list[dict[str, str]]
+) -> tuple[list[int], str]:
+    """Apply Qwen's template to a chat messages list."""
+    rendered = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    formatted = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=True,
+    )
+    if hasattr(formatted, "input_ids"):
+        formatted = formatted.input_ids
+    if hasattr(formatted, "tolist"):
+        formatted = formatted.tolist()
+    if formatted and isinstance(formatted[0], list):
+        formatted = formatted[0]
+    return [int(token_id) for token_id in formatted], str(rendered)
+
+
 def visible_token(token: str) -> str:
     """Render common tokenizer whitespace markers in a visible form."""
     return (
