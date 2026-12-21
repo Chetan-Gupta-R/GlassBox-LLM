@@ -1,96 +1,195 @@
-# LocalGPT / GlassBox LLM
+# GlassBox LLM
 
-LocalGPT is a local Streamlit assistant built on
-`Qwen/Qwen2.5-1.5B-Instruct`. It includes persistent chats, manual
-KV-cache streaming, document RAG, and bounded GlassBox X-Ray trace analysis.
+GlassBox LLM is a local, document-aware AI assistant built with Streamlit,
+PyTorch, Transformers, SQLite, FAISS, and Sentence Transformers. It uses
+`Qwen/Qwen2.5-1.5B-Instruct` locally and provides multi-turn chat, document
+RAG, persistent conversations, and optional X-Ray inspection of model turns.
 
-## Setup
-
-```powershell
-cd "D:\LLMAcadamia\GlassBox LLM"
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-streamlit run app.py
-```
-
-The Qwen model is about 3 GB and is downloaded/cached on first use.
-`all-MiniLM-L6-v2` is about 90 MB. No external LLM API is used.
-The app loads Qwen when the Streamlit application starts; subsequent reruns
-reuse the cached model resource instead of loading it again.
-Streaming output is rendered inside an assistant chat container, and the
-saved assistant transcript is refreshed once after generation completes.
-
-## Run and verify
-
-```powershell
-python -m py_compile app.py model.py tokenizer.py database.py chat.py memory.py document_loader.py embeddings.py rag.py vector_store.py xray.py visualization.py
-python -m unittest discover -s tests -v
-python -m streamlit run app.py --server.headless=true --server.port=8501
-python -c "from streamlit.testing.v1 import AppTest; at=AppTest.from_file('app.py').run(); print([str(e.value) for e in at.exception])"
-```
+No external LLM API is used.
 
 ## Features
 
-- SQLite conversations and per-chat settings/system prompts
-- Sidebar Today/Earlier grouping, open, rename, delete, and documents
-- Local PDF/TXT/DOCX loading and per-chat persistent FAISS
-- Page-aware PDF chunks and source metadata
-- Context rewriting for vague follow-up retrieval queries
-- Markdown chat, copy fallback, edit/regenerate controls
-- Bounded X-Ray trace capture and lazy one-forward-pass analysis
-- Copy control uses a small JavaScript component plus visible copy text
+- Local Qwen chat with manual KV-cache streaming
+- Persistent SQLite conversations and per-chat settings
+- Chat sidebar with new/open/rename/delete actions and Today/Earlier grouping
+- Persistent system prompts and generation settings
+- Markdown responses, copy, regenerate, edit, and stop controls
+- PDF, TXT, and DOCX upload
+- Page-aware PDF sources and section/chunk sources for TXT/DOCX
+- Per-chat FAISS indexes for document retrieval
+- Short-document full-context retrieval and hybrid embedding/BM25 retrieval
+- Optional GlassBox X-Ray traces and lazy analysis
+- X-Ray tabs for tokens, embeddings, layers, attention, hidden states, logits,
+  and generation/entropy
 
-## RAG
+## Requirements
 
-PDF text keeps page numbers. TXT/DOCX use section/chunk metadata. The vector
-index and metadata persist under `data/rag/<chat>/`. Upload dedupe uses a SHA
-256 checksum. Document deletion removes vectors and rebuilds the in-memory
-index. Scanned/empty PDFs display a no-text warning.
+- Windows, Linux, or macOS
+- Python 3.10 or newer
+- Enough disk/memory for the local model and embedding model
+- A CUDA GPU is optional; CPU and supported accelerators may be used
 
-The RAG prompt requires answers to use only supplied context and to say when
-the answer is not present.
+The Qwen model is approximately 3 GB. The default
+`all-MiniLM-L6-v2` embedding model is approximately 90 MB and may be
+downloaded on first use.
 
-## Verification fixes
+## Setup
 
-- **Stop:** an assistant placeholder is persisted before streaming and
-  checkpointed during generation. The sidebar Stop action persists the shared
-  partial buffer and clears pending/generating state.
-- **Edit:** database edit branching deletes the edited turn and every later
-  turn before inserting the edited prompt and regenerating.
-- **RAG:** short documents that fit the context budget are included in full;
-  longer documents use embedding + BM25 reciprocal-rank fusion. The RAG prompt
-  puts document context first and requires a quoted, grounded answer.
+From the project directory:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+Run GlassBox LLM:
+
+```powershell
+python -m streamlit run app.py
+```
+
+By default, Streamlit opens the app at `http://localhost:8501`.
+
+The app loads the cached/model resource during application startup. A
+subsequent Streamlit rerun reuses the cached resource.
+
+## Usage
+
+1. Start GlassBox LLM and wait for the model-loading status to finish.
+2. Enter a prompt in the chat input.
+3. Use the sidebar to change the system prompt and generation/retrieval settings.
+4. Create and open chats using the sidebar.
+5. Upload PDF, TXT, or DOCX files to attach documents to the active chat.
+6. Enable **Use documents** to include retrieved document context.
+7. Enable **LLM X-Ray traces** to store trace data for assistant turns.
+8. Open an assistant message's X-Ray control, then select **Analyze** and
+   inspect the available tabs.
+
+## Project structure
+
+- `app.py` - Streamlit application UI
+- `model.py` - model loading, sampling, streaming, and X-Ray model helpers
+- `tokenizer.py` - tokenizer and chat-template helpers
+- `chat.py` - chat message and RAG prompt construction
+- `memory.py` - context trimming and token-budget handling
+- `database.py` - SQLite chats, messages, and document metadata
+- `document_loader.py` - PDF, TXT, and DOCX extraction
+- `embeddings.py` - Sentence Transformers embedding wrapper
+- `vector_store.py` - persistent FAISS index and metadata
+- `rag.py` - chunking, short-document/full-context selection, hybrid retrieval,
+  and RAG context formatting
+- `xray.py` - bounded trace/X-Ray forward-pass helpers
+- `visualization.py` - Plotly visualization helpers
+- `tests/` - unit tests
+- `data/` - local SQLite database, uploaded documents, and RAG indexes
+
+Runtime data under `data/` should generally remain local and is ignored by Git
+as configured in `.gitignore`.
+
+## RAG behavior
+
+PDF text is extracted with page metadata. TXT and DOCX text uses section/chunk
+metadata because those formats do not have reliable PDF-style page numbers.
+
+For a short document that fits the configured context budget, GlassBox LLM
+can include the complete document instead of relying only on top-k chunks.
+For longer documents, retrieval combines embedding similarity with a simple
+BM25-style keyword score using reciprocal-rank fusion.
+
+The RAG prompt places document context before the question and asks the model
+to answer only from that context. Out-of-context questions should be reported
+as not present in the supplied documents.
+
+Uploaded documents are deduplicated by checksum. Deleting a document removes
+its metadata and vectors/index entries from the active chat.
 
 ## X-Ray
 
-Enable X-Ray in Settings to store prompt text and bounded candidates for an
-assistant turn. Opening X-Ray and selecting Analyze runs one eager forward pass
-over bounded prompt/generated token IDs. Available views include tokens,
-embeddings, layers/norms, attention, hidden states, logits, and generation
-entropy. Attention is causal and lower-triangular. Long prompts are capped
-(default 256) and truncated sequences are announced.
+When enabled, X-Ray stores bounded prompt and next-token trace data for an
+assistant turn. **Analyze** runs a lazy eager forward pass over stored/bounded
+token IDs. Long prompts are capped to the configured maximum and the UI reports
+when truncation occurred.
 
-## Verification status
+Available views:
 
-The real Qwen model was available locally and completed short streaming and
-RAG prompts in this environment. A three-page PDF was created for
-verification; extraction and retrieval correctly returned page 2 for a plant
-location question and the store reloaded across a fresh process.
+- Tokens
+- Embeddings
+- Layers
+- Attention
+- Hidden States
+- Logits
+- Generation/entropy
 
-Full browser interaction for every control may differ by Streamlit/runtime
-state. Stop, Edit and Regenerate depend on Streamlit script cancellation/re-run
-behavior and should be exercised interactively. The full PDF generation and
-answer-quality result depends on model hardware/download state.
+Attention analysis is designed to remain causal/lower-triangular.
 
-## Known limitations
+## Stop and message controls
 
-- Streamlit cannot pause a blocking Python loop via a normal in-process button
-  with absolute cross-browser guarantees. Stop is implemented through script
-  cancellation/re-run and partial-answer persistence may depend on Streamlit
-  re-run exception behavior.
-- Full multi-turn/UI/browser automation was not fully certified in this pass.
-- X-Ray "this turn's user message" uses user token IDs rather than a separate
-  chat-templated forward pass; full prompt and generated IDs are used for the
-  full-prompt view.
-- The PDF in the original project request was not supplied; the verification
-  PDF was generated locally.
+- **Stop:** requests generation cancellation and clears pending/generation
+  state. An assistant placeholder is persisted and partial output is
+  checkpointed when possible.
+- **Copy:** uses a small JavaScript clipboard component plus visible copyable
+  text.
+- **Regenerate:** generates another response for the associated turn.
+- **Edit:** editing a user turn uses database branch semantics intended to remove
+  the edited turn and later messages before regeneration.
+
+Stop and edit behavior can depend on Streamlit rerun/cancellation timing and
+should be verified interactively.
+
+## Tests
+
+Run unit tests:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Compile project modules:
+
+```powershell
+python -m py_compile app.py model.py tokenizer.py database.py chat.py memory.py document_loader.py embeddings.py rag.py vector_store.py xray.py visualization.py
+```
+
+Run Streamlit startup verification:
+
+```powershell
+python -m streamlit run app.py --server.headless=true --server.port=8501
+
+python -c "from streamlit.testing.v1 import AppTest; at=AppTest.from_file('app.py').run(); print([str(e.value) for e in at.exception])"
+```
+
+## Current verification and known limitations
+
+- The local Qwen model can be loaded and used for streaming in a supported
+  environment.
+- Unit tests cover chunking, metadata, context trimming, database CRUD,
+  edit branching, query rewriting, retrieval ranking, and sampling cases.
+- Human UI verification of every control is not fully automated and may vary
+  with Streamlit/browser behavior.
+- Stop partial persistence and edit truncation should be tested in live browser
+  runs; cancellation behavior is timing-sensitive.
+- RAG answer quality depends on document structure, retrieval, and the
+  1.5B model. A full resume/multi-document before/after hit-rate evaluation
+  should be run before claiming measured answer-quality improvements.
+- X-Ray can be slow or memory-intensive for long prompts; sequence limits and
+  lazy analysis are used to bound work.
+- Model and embedding downloads require network access on first use unless
+  already cached.
+
+## Configuration and data
+
+Data is stored locally under `data/`, including:
+
+- `data/localgpt.sqlite3` - conversations, messages, settings, and documents
+- `data/documents/<chat>/` - uploaded originals
+- `data/rag/<chat>/` - FAISS index and metadata
+
+These locations may contain personal/user documents and should not be
+committed.
+
+## License
+
+Add an appropriate project license if this repository is intended for
+distribution.
