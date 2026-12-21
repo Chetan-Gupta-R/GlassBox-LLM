@@ -78,6 +78,19 @@ class TestPhase2(unittest.TestCase):
             results = store.search(np.array([1.0, 0.0], dtype=np.float32), top_k=1)
             self.assertEqual(results[0]["document"], "a")
 
+    def test_edit_branch_truncates_later_messages(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            database = Database(Path(directory) / "edit.sqlite3")
+            database.upsert_chat("c1", "Edit", "system", {}, "2026-01-01", "2026-01-01")
+            first = database.add_message("c1", "user", "first", "2026-01-01")
+            database.add_message("c1", "assistant", "answer 1", "2026-01-01")
+            database.add_message("c1", "user", "second", "2026-01-01")
+            database.add_message("c1", "assistant", "answer 2", "2026-01-01")
+            database.edit_branch("c1", first, "edited first")
+            messages = database.get_messages("c1")
+            self.assertEqual([message["content"] for message in messages],
+                             ["edited first"])
+
 
 if __name__ == "__main__":
     unittest.main()

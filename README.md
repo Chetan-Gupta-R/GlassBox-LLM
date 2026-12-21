@@ -50,6 +50,17 @@ index. Scanned/empty PDFs display a no-text warning.
 The RAG prompt requires answers to use only supplied context and to say when
 the answer is not present.
 
+## Verification fixes
+
+- **Stop:** an assistant placeholder is persisted before streaming and
+  checkpointed during generation. The sidebar Stop action persists the shared
+  partial buffer and clears pending/generating state.
+- **Edit:** database edit branching deletes the edited turn and every later
+  turn before inserting the edited prompt and regenerating.
+- **RAG:** short documents that fit the context budget are included in full;
+  longer documents use embedding + BM25 reciprocal-rank fusion. The RAG prompt
+  puts document context first and requires a quoted, grounded answer.
+
 ## X-Ray
 
 Enable X-Ray in Settings to store prompt text and bounded candidates for an

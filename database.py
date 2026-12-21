@@ -140,10 +140,38 @@ class Database:
                 "DELETE FROM messages WHERE chat_id=? AND id>?", (chat_id, message_id)
             )
 
+    def edit_branch(self, chat_id: str, message_id: int, content: str) -> None:
+        """Update a user turn and remove that turn's reply and every later turn."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE messages SET content=? WHERE id=? AND chat_id=?",
+                (content, message_id, chat_id),
+            )
+            connection.execute(
+                "DELETE FROM messages WHERE chat_id=? AND id>=?", (chat_id, message_id)
+            )
+            connection.execute(
+                """INSERT INTO messages(chat_id,role,content,created_at,settings,sources,trace)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (chat_id, "user", content, datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                 "{}", "[]", "{}"),
+            )
+
     def update_message(self, message_id: int, content: str) -> None:
         with self._connect() as connection:
             connection.execute(
                 "UPDATE messages SET content=? WHERE id=?", (content, message_id)
+            )
+
+    def update_message_full(self, message_id: int, content: str,
+                            settings: dict[str, Any] | None = None,
+                            sources: list[dict[str, Any]] | None = None,
+                            trace: dict[str, Any] | None = None) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE messages SET content=?,settings=?,sources=?,trace=? WHERE id=?""",
+                (content, json.dumps(settings or {}), json.dumps(sources or []),
+                 json.dumps(trace or {}), message_id),
             )
 
     def delete_message_from(self, chat_id: str, message_id: int) -> None:

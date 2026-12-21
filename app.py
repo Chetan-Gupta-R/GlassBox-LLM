@@ -10,6 +10,10 @@ from uuid import uuid4
 import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
+try:
+    from streamlit.runtime.scriptrunner import RerunException
+except ImportError:
+    RerunException = type("_RerunException", (BaseException,), {})
 
 from chat import auto_title, build_messages
 from database import Database
@@ -18,7 +22,7 @@ from embeddings import Embedder
 from memory import trim_history
 from model import load_model, stream_messages
 from paths import MODEL_CACHE_DIR
-from rag import chunk_pages, format_context, rewrite_query
+from rag import chunk_pages, format_context, retrieval_context, rewrite_query
 from tokenizer import load_tokenizer
 from vector_store import VectorStore
 from visualization import (
@@ -99,8 +103,11 @@ def copy_control(text: str, key: str) -> None:
         f"""<button onclick="navigator.clipboard.writeText('{safe}')">Copy</button>
         <textarea style="width:100%;height:60px">{text}</textarea>""",
         height=95,
-        key=key,
     )
+
+
+def visible_xray(tokenizer, token_id: int) -> str:
+    return str(tokenizer.convert_ids_to_tokens(token_id)).replace("Ġ", "␠").replace("▁", "␠")
 
 
 active_id = ensure_chat()
@@ -170,7 +177,14 @@ with st.sidebar:
                                       int(chat["settings"].get("context_token_budget", 4096)))
     xray_enabled = st.toggle("Enable LLM X-Ray traces")
     if st.button("Stop generation", use_container_width=True):
+        partial_id = st.session_state.get("assistant_partial_id")
+        partial_text = st.session_state.get("assistant_partial_text", "")
+        if partial_id:
+            DB.update_message_full(int(partial_id), partial_text,
+                                   {"partial": True})
         st.session_state["stop_requested"] = True
+        st.session_state.pop("generating", None)
+        st.session_state.pop("pending_prompt", None)
         st.rerun()
     if system_prompt != chat["system_prompt"]:
         DB.update_chat_system_prompt(active_id, system_prompt)
@@ -200,8 +214,7 @@ for message in messages:
                 edited = st.text_area("Edit message", message["content"],
                                       key=f"edittext-{message['id']}")
                 if st.button("Save & regenerate", key=f"saveedit-{message['id']}"):
-                    DB.update_message(message["id"], edited)
-                    DB.truncate_messages_after(active_id, message["id"])
+                    DB.edit_branch(active_id, message["id"], edited)
                     st.session_state[f"editing-{message['id']}"] = False
                     st.session_state["pending_prompt"] = edited
                     st.rerun()
@@ -307,10 +320,6 @@ if uploaded is not None:
         else:
             st.warning("No text could be extracted from this PDF or document.")
 
-def visible_xray(tokenizer, token_id: int) -> str:
-    return str(tokenizer.convert_ids_to_tokens(token_id)).replace("Ġ", "␠").replace("▁", "␠")
-
-
 regenerate_id = st.session_state.pop("regenerate", None)
 if regenerate_id:
     all_messages = DB.get_messages(active_id)
@@ -328,14 +337,18 @@ pending = st.session_state.pop("pending_prompt", None)
 prompt = pending or st.chat_input("Message LocalGPT")
 
 if prompt:
-    history = [{"role": m["role"], "content": m["content"]} for m in messages]
+    history_messages = list(messages)
+    if pending and history_messages and history_messages[-1]["role"] == "user" and history_messages[-1]["content"] == prompt:
+        history_messages = history_messages[:-1]
+    history = [{"role": m["role"], "content": m["content"]} for m in history_messages]
     sources = []
     retrieved_context = ""
     if use_documents and documents:
         query = rewrite_query(prompt, history[-4:])
         try:
             store = VectorStore(DATA / "rag" / active_id)
-            sources = store.search(embedder().encode([query])[0], retrieval_top_k)
+            sources = retrieval_context(store, query, embedder().encode([query])[0],
+                                        retrieval_top_k, int(context_budget))
             retrieved_context = format_context(sources)
         except Exception as exc:
             st.warning(f"Document retrieval failed: {exc}")
@@ -343,7 +356,8 @@ if prompt:
                            reserve_tokens=max_tokens)
     model_messages = build_messages(system_prompt, history, prompt, retrieved_context)
 
-    user_id = DB.add_message(active_id, "user", prompt, now())
+    if not pending:
+        DB.add_message(active_id, "user", prompt, now())
     if len(messages) == 0:
         DB.upsert_chat(active_id, auto_title(prompt), system_prompt,
                        {"temperature": temperature, "top_k": top_k,
@@ -355,6 +369,12 @@ if prompt:
     model, tokenizer, device = resources()
     response_parts: list[str] = []
     steps = []
+    assistant_id = DB.add_message(active_id, "assistant", "", now(),
+                                   {"temperature": temperature}, sources)
+    st.session_state["assistant_partial_id"] = assistant_id
+    st.session_state["assistant_partial_text"] = ""
+    st.session_state["generating"] = True
+    saved_partial = False
     try:
         # Keep streaming output inside an assistant chat container. Saving and
         # rerunning once after the generator finishes prevents reruns from
@@ -367,6 +387,9 @@ if prompt:
                     response_parts.append(event["text"])
                     steps.append(event["step"])
                     placeholder.markdown("".join(response_parts) + "▌")
+                    st.session_state["assistant_partial_text"] = "".join(response_parts)
+                    if len(response_parts) % 3 == 0:
+                        DB.update_message(assistant_id, "".join(response_parts))
                 else:
                     trace = {"prompt": event["rendered_prompt"],
                              "model_input_ids": event["model_input_ids"],
@@ -375,13 +398,32 @@ if prompt:
                              "steps": event["steps"]} if xray_enabled else {}
                     full_response = "".join(response_parts)
                     placeholder.markdown(full_response)
-                    DB.add_message(active_id, "assistant", full_response, now(),
-                                   {"temperature": temperature}, sources, trace)
+                    DB.update_message_full(assistant_id, full_response,
+                                           {"temperature": temperature}, sources, trace)
+                    saved_partial = True
+                    st.session_state.pop("assistant_partial_id", None)
+                    st.session_state.pop("assistant_partial_text", None)
+                    st.session_state.pop("generating", None)
         st.rerun()
+    except RerunException:
+        if response_parts and not saved_partial:
+            DB.update_message_full(assistant_id, "".join(response_parts),
+                                   {"temperature": temperature, "partial": True}, sources)
+        st.session_state.pop("stop_requested", None)
+        st.session_state.pop("pending_prompt", None)
+        raise
+    except BaseException as exc:
+        # Streamlit reruns and cancellations raise exceptions derived outside
+        # Exception. Save in finally-style cleanup without making more UI calls.
+        if response_parts and not saved_partial:
+            DB.update_message_full(assistant_id, "".join(response_parts),
+                                   {"temperature": temperature, "partial": True}, sources)
+        st.session_state.pop("stop_requested", None)
+        st.session_state.pop("pending_prompt", None)
+        if not isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
     except Exception as exc:
         if response_parts:
-            DB.add_message(active_id, "assistant", "".join(response_parts), now(),
-                           {"temperature": temperature}, sources,
-                           {"prompt": "", "model_input_ids": [], "generated_ids": [], "steps": steps}
-                           if xray_enabled else {})
+            DB.update_message_full(assistant_id, "".join(response_parts),
+                                   {"temperature": temperature, "partial": True}, sources)
         st.error(f"Generation failed or was cancelled: {exc}")

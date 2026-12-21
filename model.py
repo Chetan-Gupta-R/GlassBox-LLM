@@ -848,6 +848,7 @@ def stream_messages(
                 "step": offset + 1,
                 "token_id": token_id,
                 "text": text,
+                "token": visible_token(tokenizer.convert_ids_to_tokens(token_id)),
                 "probability": float(raw[token_id].item()),
                 "sampling_probability": float(sampling_prob.item()),
                 "rank": int(torch.count_nonzero(logits > logits[token_id]).item()) + 1,

@@ -15,9 +15,12 @@ def build_messages(system_prompt: str, history: list[dict[str, str]],
     )
     if retrieved_context:
         user_text = (
-            "Answer ONLY from the document context below. If the answer is not in it, "
-            "say clearly that it is not in the documents.\n\n"
-            f"Document context:\n{retrieved_context}\n\nQuestion:\n{user_text}"
+            "DOCUMENT CONTEXT (answer only from this text):\n"
+            f"{retrieved_context}\n\n"
+            "INSTRUCTIONS: Answer concisely and quote the relevant line when possible. "
+            "If the answer is not in the document context, say exactly: "
+            "\"The answer is not in the provided documents.\"\n\n"
+            f"QUESTION: {user_text}"
         )
     messages.append({"role": "user", "content": user_text})
     return messages
